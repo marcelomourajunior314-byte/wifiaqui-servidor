@@ -42,11 +42,13 @@ const novoDO = () => { const mem = new Map(); const obj = new MOD.Rede({ storage
 const { log } = await import(pathToFileURL(tmp + '/sockets.mjs'));
 
 console.log('Servidor (cloudflare/src/worker.js)');
-let files, pc, calls;
+let files, pc, calls; const mp = { status: 'pending' };
 const reset = () => { files = { 'planos.json': { content: JSON.stringify([{ id: 'p60', nome: 'Turbo', minutos: 60, preco: 800, ativo: true }]) }, 'rede.json': { content: JSON.stringify({ capacidadeMbps: 200, testeVelocidadeMin: 5 }) } }; pc = { status: 200, body: { success: true, paid: true } }; calls = []; log.length = 0; if (typeof env !== 'undefined') env.REDE = novoDO(); };
 globalThis.fetch = async (u, o = {}) => { u = String(u); const m = o.method || 'GET'; calls.push([m, u, o.body]); const J = (x, s = 200) => new Response(JSON.stringify(x), { status: s });
   if (u.includes('api.github.com/gists') && m === 'GET') return J({ files });
   if (u.includes('api.github.com/gists') && m === 'PATCH') { const b = JSON.parse(o.body).files; for (const k in b) files[k] = { content: b[k].content }; return J({}); }
+  if (u.includes('api.mercadopago.com/v1/payments') && m === 'POST') { mp.ref = JSON.parse(o.body).external_reference; mp.amount = JSON.parse(o.body).transaction_amount; return J({ id: 777, point_of_interaction: { transaction_data: { qr_code: '0002PIXCODE', qr_code_base64: 'QQ==' } } }, 201); }
+  if (u.includes('api.mercadopago.com/v1/payments/')) return J({ id: 777, status: mp.status, external_reference: mp.ref, transaction_amount: mp.amount + (mp.diff || 0), point_of_interaction: { transaction_data: { qr_code: '0002PIXCODE', qr_code_base64: 'QQ==' } } });
   if (u.endsWith('/payment_check')) return J(pc.body, pc.status);
   if (u.includes('/links')) return J({ url: 'https://pay/1' });
   if (u.includes('telegram')) return J({ ok: true });
@@ -84,6 +86,19 @@ reset(); files['vendas.json'] = { content: JSON.stringify([{ id: 'old-1', plano_
 // venda que sumiu do registro é refeita pela descrição da cobrança e o acesso é liberado
 reset(); await run('POST', '/webhook/infinitepay', { order_nsu: 'zzzz-9999', transaction_nsu: 'T', invoice_slug: 'S', items: [{ description: 'WiFi Aqui | Turbo (60min) | IP:192.168.50.9 | MAC:AA:BB:CC:DD:EE:55 | NOME:Ana | CEL:4799' }] });
 ok(tg().some(m => m.includes('NOVA VENDA') && m.includes('Ana') && m.includes('4799')), 'venda sumida é reconstruída (com nome e celular) e liberada');
+// Pix próprio (Mercado Pago)
+reset(); { const envOld = env; env = { ...env, MERCADOPAGO_TOKEN: 'mp' }; mp.status = 'pending'; mp.diff = 0;
+  ok((await (await run('GET', '/portal/planos')).json()).pix === true, 'portal sabe que o Pix está disponível');
+  const pr = await (await run('POST', '/portal/pix', { plano: 'p60', nome: 'Rita', cel: '(47) 99999-0000', mac: 'AA:BB:CC:DD:EE:31', ip: '192.168.50.31' })).json();
+  ok(pr.sucesso && pr.qr_code === '0002PIXCODE' && pr.qr_base64 === 'QQ==' && vendas()[0]?.metodo === 'pix' && vendas()[0].cliente_celular === '47999990000', 'Pix: gera QR/copia-e-cola e registra a venda');
+  let st = await (await run('GET', '/portal/status/' + pr.venda_id)).json(); ok(!st.pago, 'Pix pendente: não libera');
+  mp.status = 'approved'; mp.diff = 1; st = await (await run('GET', '/portal/status/' + pr.venda_id)).json(); ok(!st.pago, 'Pix com valor diferente do plano NÃO libera');
+  mp.diff = 0; st = await (await run('GET', '/portal/status/' + pr.venda_id)).json(); ok(st.pago && tg().filter(x => x.includes('NOVA VENDA') && x.includes('Pix') && x.includes('Rita')).length === 1, 'Pix aprovado libera e avisa uma vez');
+  await run('POST', '/webhook/mercadopago', { type: 'payment', data: { id: '777' } }); ok(tg().filter(x => x.includes('NOVA VENDA')).length === 1, 'webhook do Mercado Pago repetido não duplica');
+  reset(); const pr2 = await (await run('POST', '/portal/pix', { plano: 'p60', nome: 'Beto', mac: 'AA:BB:CC:DD:EE:32' })).json(); mp.status = 'approved'; mp.diff = 0;
+  await run('POST', '/webhook/mercadopago', { type: 'payment', data: { id: '777' } }); ok(vendas()[0]?.status === 'pago', 'webhook do Mercado Pago libera o acesso');
+  env = envOld; reset(); ok((await run('POST', '/portal/pix', { plano: 'p60' })).status === 503, 'sem token do Mercado Pago o Pix fica indisponível');
+}
 reset(); ok((await run('GET', '/admin/dashboard')).status === 401, 'admin sem senha → 401');
 reset(); ok((await (await run('GET', '/admin/mikrotik/status', null, { 'x-admin-password': 's' })).json()).conectado === true, 'admin: status do Mikrotik');
 

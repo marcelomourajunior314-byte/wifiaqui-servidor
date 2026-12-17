@@ -59,7 +59,17 @@ input.err{border-color:#f87171}
     <input id="cel" placeholder="Celular com DDD" inputmode="tel" autocomplete="tel">
   </div>
 
+  <button id="pagarPix" class="btn hide" type="button">Pagar com Pix</button>
   <a id="pagar" class="btn hide" href="#" role="button">Pagar agora</a>
+
+  <div id="pixBox" class="card hide" style="text-align:center">
+    <h2>Pague com Pix</h2>
+    <img id="pixQr" alt="QR Code do Pix" style="width:220px;height:220px;background:#fff;border-radius:12px;padding:8px;margin:6px auto;display:none">
+    <div class="note" style="margin:6px 0">No app do seu banco: <b>Pix → Pix Copia e Cola</b> (ou leia o QR Code)</div>
+    <input id="pixCod" readonly onclick="this.select()" style="font-size:12px">
+    <button id="pixCopiar" class="btn" type="button">Copiar código Pix</button>
+    <div id="pixSt" class="note">Aguardando o pagamento… a liberação é automática.</div>
+  </div>
   <div class="note">Pagamento por Pix ou cartão, processado pela InfinitePay</div>
 
   <div id="hist" class="card hide"><h2>Meus acessos</h2><div id="histLista"></div></div>
@@ -88,18 +98,18 @@ const ctx = (() => {
 const clienteMac = () => ctx.mac, clienteIp = () => ctx.ip, clienteLg = () => ctx.lg;
 const nova = !!q.get('nova'); // veio do botão "comprar mais tempo": não retoma compra antiga
 const fresco = !!q.get('lg') || nova; // chegou agora pelo login do hotspot (conexão nova)
-let plano = null, vendaId = null, timer = null;
+let plano = null, vendaId = null, timer = null, pixOK = false;
 
 // ---- planos
 const fmt = (c) => 'R$ ' + (c / 100).toFixed(2).replace('.', ',');
 const dur = (m) => m >= 60 ? (m / 60) + (m === 60 ? ' hora' : ' horas') : m + (m === 1 ? ' minuto' : ' minutos');
 function mostrarPlanos(d) {
-  const el = $('planos'); el.innerHTML = ''; plano = null; $('form').classList.add('hide'); $('pagar').classList.add('hide');
+  const el = $('planos'); el.innerHTML = ''; plano = null; pixOK = !!d.pix; $('form').classList.add('hide'); $('pagar').classList.add('hide'); $('pagarPix').classList.add('hide');
   (d.planos || []).forEach(p => {
     const b = document.createElement('div'); b.className = 'plan';
     b.innerHTML = '<div><div class="n"></div><div class="d"></div></div><div class="p"></div>';
     b.querySelector('.n').textContent = p.nome; b.querySelector('.d').textContent = dur(p.minutos) + ' de acesso'; b.querySelector('.p').textContent = fmt(p.preco);
-    b.onclick = () => { plano = p; document.querySelectorAll('.plan').forEach(x => x.classList.remove('sel')); b.classList.add('sel'); $('form').classList.remove('hide'); $('pagar').classList.remove('hide'); $('pagar').textContent = 'Pagar ' + fmt(p.preco); atualizar(); };
+    b.onclick = () => { plano = p; document.querySelectorAll('.plan').forEach(x => x.classList.remove('sel')); b.classList.add('sel'); $('form').classList.remove('hide'); $('pagar').classList.remove('hide'); $('pagar').textContent = (pixOK ? 'Cartão ou outras formas · ' : 'Pagar ') + fmt(p.preco); $('pagar').classList.toggle('alt', pixOK); $('pagarPix').classList.toggle('hide', !pixOK); $('pagarPix').textContent = 'Pagar com Pix · ' + fmt(p.preco); atualizar(); };
     el.appendChild(b);
   });
 }
@@ -128,6 +138,29 @@ $('pagar').addEventListener('click', (e) => {
   vigiar();
 });
 
+// ---- Pix próprio: QR e copia-e-cola direto no portal (sem checkout externo, sem código por SMS)
+function mostrarPix(d) {
+  vendaId = d.venda_id; $('pixCod').value = d.qr_code || '';
+  const img = $('pixQr'); if (d.qr_base64) { img.src = 'data:image/png;base64,' + d.qr_base64; img.style.display = 'block'; } else img.style.display = 'none';
+  $('pixBox').classList.remove('hide'); $('contBtn').classList.add('hide'); $('pagarPix').classList.add('hide'); $('pagar').classList.add('hide'); $('form').classList.add('hide');
+  $('pixBox').scrollIntoView({ behavior: 'smooth' }); vigiar();
+}
+$('pagarPix').addEventListener('click', async () => {
+  if (!plano) return;
+  if (!$('nome').value.trim()) { $('nome').classList.add('err'); $('nome').focus(); return; }
+  $('nome').classList.remove('err'); const b = $('pagarPix'); b.disabled = true; const t0 = b.textContent; b.textContent = 'Gerando Pix…';
+  try {
+    const r = await fetch('/portal/pix', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ plano: plano.id, nome: $('nome').value.trim(), cel: $('cel').value.trim(), mac: clienteMac(), ip: clienteIp() }) });
+    const d = await r.json(); if (!d.sucesso) throw new Error(d.erro || 'erro'); mostrarPix(d);
+  } catch (e) { b.textContent = 'Não foi possível gerar o Pix. Tente de novo'; setTimeout(() => { b.textContent = t0; }, 3000); }
+  b.disabled = false;
+});
+$('pixCopiar').addEventListener('click', async () => {
+  const c = $('pixCod'); c.select();
+  try { await navigator.clipboard.writeText(c.value); } catch (e) { try { document.execCommand('copy'); } catch (e2) {} }
+  $('pixCopiar').textContent = 'Código copiado! Abra o app do seu banco'; setTimeout(() => { $('pixCopiar').textContent = 'Copiar código Pix'; }, 4000);
+});
+
 // ---- confirmação (em silêncio, sem trocar de tela)
 function vigiar() {
   clearInterval(timer);
@@ -145,7 +178,7 @@ function liberado(s, aoAbrir) {
   const fim0 = new Date(s.inicio_sessao || Date.now()).getTime() + (s.plano_minutos || 60) * 60000;
   if (aoAbrir && fim0 <= Date.now()) return false; // tempo já acabou: mostra o portal para comprar de novo
   $('main').classList.add('hide'); $('done').classList.remove('hide');
-  $('aguarde').classList.add('hide');
+  $('aguarde').classList.add('hide'); $('pixBox').classList.add('hide');
   const fim = new Date(s.inicio_sessao || Date.now()).getTime() + (s.plano_minutos || 60) * 60000;
   const tick = () => { const r = Math.max(0, Math.round((fim - Date.now()) / 1000)); if (r === 0) { $('doneIco').textContent = '⏰'; $('doneTit').textContent = 'Seu tempo acabou'; $('doneNote').textContent = 'Para continuar navegando, compre um novo plano.'; } $('tempo').textContent = String(Math.floor(r / 60)).padStart(2, '0') + ':' + String(r % 60).padStart(2, '0'); };
   tick(); setInterval(tick, 1000);
@@ -175,6 +208,7 @@ function novaCompra() {
     if (d.venda_id && d.status === 'pago' && !fresco) { const s = await (await fetch('/portal/status/' + d.venda_id)).json(); if (s.pago && s.liberado && liberado(s, true)) return; if (s.pago && !s.liberado) { vendaId = d.venda_id; $('aguarde').classList.remove('hide'); vigiar(); } }
     if (d.venda_id && d.status === 'pendente') {
       vendaId = d.venda_id; vigiar();
+      if (d.metodo === 'pix') { try { const px = await (await fetch('/portal/pix/' + d.venda_id)).json(); if (px.sucesso) { mostrarPix(px); return; } } catch (e) {} }
       if (d.url) { $('contBtn').classList.remove('hide'); $('contBtn').onclick = () => { if (!window.open(d.url, '_blank')) location.href = d.url; }; }
     }
   } catch (e) {}

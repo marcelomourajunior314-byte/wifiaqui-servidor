@@ -148,8 +148,10 @@ async function mkStatus(env) { try { const i = await comMikrotik(env, mk => mk.c
 
 // ---------------- Util ----------------
 const agora = () => new Date().toISOString();
-const hoje = () => agora().slice(0, 10);
-const mes = () => agora().slice(0, 7);
+// dia/mês no fuso de São Paulo (UTC-3, sem horário de verão): o "hoje" do painel não vira às 21h
+const locDia = iso => { const t = new Date(iso).getTime(); return Number.isFinite(t) ? new Date(t - 3 * 3600e3).toISOString().slice(0, 10) : ''; };
+const hoje = () => locDia(agora());
+const mes = () => hoje().slice(0, 7);
 const ipDe = req => req.headers.get('CF-Connecting-IP') || null;
 async function corpo(req) {
   const ct = req.headers.get('content-type') || '';
@@ -179,8 +181,26 @@ async function confirmarPagamento(env, body) {
   } catch (e) { console.error('payment_check', e.message); return 'indefinido'; }
 }
 
+// ---------------- Pix próprio (Mercado Pago): sem checkout externo e sem código por SMS ----------------
+const MP = 'https://api.mercadopago.com';
+const mpHeaders = (env, extra = {}) => ({ 'Authorization': 'Bearer ' + env.MERCADOPAGO_TOKEN, 'Content-Type': 'application/json', ...extra });
+function dadosCliente(o) {
+  const mac = /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(o.mac || '') ? o.mac.toUpperCase() : null;
+  const ip = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)\d{1,3}\.\d{1,3}(\.\d{1,3})?$/.test(o.ip || '') ? o.ip : null;
+  return { mac_cliente: mac, ip_cliente: ip, cliente_nome: String(o.nome || '').replace(/[^\p{L}\p{N} .'-]/gu, '').trim().slice(0, 60), cliente_celular: String(o.cel || '').replace(/\D/g, '').slice(0, 13) };
+}
+async function mpPagamento(env, id) { const r = await fetch(`${MP}/v1/payments/${encodeURIComponent(id)}`, { headers: mpHeaders(env) }); if (!r.ok) throw new Error('mp ' + r.status); return r.json(); }
+// Confere no Mercado Pago (fonte da verdade): aprovado, da venda certa e com o valor certo. Só então libera.
+async function conferirPix(env, venda) {
+  if (!venda?.mp_id || venda.status !== 'pendente') return false;
+  const d = await mpPagamento(env, venda.mp_id).catch(e => (console.error('mp', e.message), null));
+  if (!d || d.status !== 'approved' || d.external_reference !== venda.id || Math.round(d.transaction_amount * 100) !== Math.round(venda.valor)) return false;
+  await processarPagamento({ order_nsu: venda.id, items: [] }, env, 'pago');
+  return true;
+}
+
 // ---------------- Webhook ----------------
-async function processarPagamento(body, env) {
+async function processarPagamento(body, env, confirmado) {
   const { order_nsu, items } = body || {};
   if (!order_nsu) return;
   await vListar(env); // garante que o DO já recebeu as vendas antigas do Gist
@@ -193,7 +213,7 @@ async function processarPagamento(body, env) {
   }
   if (!venda) { await telegram(env, `⚠️ WiFi Aqui: aviso de pagamento para venda desconhecida (${order_nsu}). Se o valor caiu, libere manualmente.`); return; }
   if (venda.status === 'pago') return;
-  const conf = await confirmarPagamento(env, body);
+  const conf = confirmado || await confirmarPagamento(env, body);
   if (conf === 'nao_pago') {
     console.warn('Webhook recusado (pagamento não confirmado na InfinitePay)', order_nsu);
     await telegram(env, `⚠️ WiFi Aqui: aviso de pagamento RECUSADO (não confirmado na InfinitePay)\nVenda: ${order_nsu}\nSe o valor caiu na sua conta, libere o acesso manualmente.`);
@@ -223,7 +243,7 @@ async function processarPagamento(body, env) {
     } catch (e) { console.error('Mikrotik direto falhou (vai pela sincronização):', e.message); }
   }
   await vEspelhar(env);
-  await telegram(env, ['💳 NOVA VENDA — WiFi Aqui!', `📶 Plano: ${plano.nome} (${plano.minutos}min)`, `💰 Valor: R$${(venda.valor / 100).toFixed(2)}`,
+  await telegram(env, ['💳 NOVA VENDA — WiFi Aqui!', `📶 Plano: ${plano.nome} (${plano.minutos}min)${venda.metodo === 'pix' ? ' — Pix' : ''}`, `💰 Valor: R$${(venda.valor / 100).toFixed(2)}`,
     venda.cliente_nome ? `👤 Nome: ${venda.cliente_nome}` : '', venda.cliente_celular ? `📱 Celular: ${venda.cliente_celular}` : '',
     `🔌 MAC: ${venda.mac_cliente || 'N/A'}`, `🌐 IP: ${venda.ip_cliente || 'N/A'}`, conf === 'indefinido' ? '⚠️ Não consegui confirmar na InfinitePay agora — confira se o valor caiu.' : ''].filter(Boolean).join('\n'));
 }
@@ -360,7 +380,7 @@ export default {
         if (!mac) return json({ sucesso: true, venda_id: null });
         const limite = Date.now() - 10 * 60 * 1000;
         const v = (await lerVendas(env)).filter(x => (x.mac_cliente || '').toLowerCase() === mac && ['pendente', 'pago'].includes(x.status) && new Date(x.criado_em).getTime() > limite).sort((a, b) => new Date(b.criado_em) - new Date(a.criado_em))[0];
-        return json({ sucesso: true, venda_id: v ? v.id : null, status: v ? v.status : null, url: v && v.status === 'pendente' ? (v.url_checkout || null) : null });
+        return json({ sucesso: true, venda_id: v ? v.id : null, status: v ? v.status : null, url: v && v.status === 'pendente' ? (v.url_checkout || null) : null, metodo: v?.metodo || 'checkout' });
       }
       if (p === '/portal/historico') {
         const mac = (url.searchParams.get('mac') || '').toLowerCase();
@@ -369,10 +389,42 @@ export default {
         const compras = (await lerVendas(env)).filter(x => (x.mac_cliente || '').toLowerCase() === mac && x.status === 'pago').sort((a, b) => b.criado_em.localeCompare(a.criado_em)).slice(0, 10).map(x => { const pl = planos.find(y => y.id === x.plano_id); return { id: x.id.slice(0, 8), plano: pl?.nome || '', minutos: pl?.minutos || 0, valor: x.valor, status: x.status, criado_em: x.criado_em, inicio_sessao: x.inicio_sessao || null }; });
         return json({ sucesso: true, compras });
       }
-      if (p === '/portal/planos') return json({ sucesso: true, planos: (await lerPlanos(env, true)).filter(x => x.ativo) });
+      if (p === '/portal/planos') return json({ sucesso: true, pix: !!env.MERCADOPAGO_TOKEN, planos: (await lerPlanos(env, true)).filter(x => x.ativo) });
+      // Pix: cria a cobrança no Mercado Pago e devolve o QR / copia-e-cola
+      if (p === '/portal/pix' && m === 'POST') {
+        if (!env.MERCADOPAGO_TOKEN) return json({ sucesso: false, erro: 'Pix indisponível' }, 503);
+        const b = await corpo(req); const plano = (await lerPlanos(env, true)).find(x => x.id === b.plano);
+        if (!plano) return json({ sucesso: false, erro: 'Plano não encontrado' }, 400);
+        const c = dadosCliente(b); const vendaId = crypto.randomUUID();
+        const exp = new Date(Date.now() + 30 * 60e3 - 3 * 3600e3).toISOString().replace('Z', '-03:00');
+        const r = await fetch(MP + '/v1/payments', { method: 'POST', headers: mpHeaders(env, { 'X-Idempotency-Key': vendaId }), body: JSON.stringify({ transaction_amount: +(plano.preco / 100).toFixed(2), description: `WiFi Aqui ${plano.nome} (${plano.minutos}min)`, payment_method_id: 'pix', external_reference: vendaId, notification_url: `${url.origin}/webhook/mercadopago`, date_of_expiration: exp, payer: { email: 'cliente@wifiaqui.com', first_name: c.cliente_nome || 'Cliente' } }) });
+        const d = await r.json().catch(() => ({})); const td = d.point_of_interaction?.transaction_data;
+        if (!r.ok || !td?.qr_code) { console.error('MercadoPago', r.status, JSON.stringify(d).slice(0, 400)); return json({ sucesso: false, erro: 'Erro ao gerar o Pix', detalhe: d.message || ('HTTP ' + r.status) }, 502); }
+        await vListar(env);
+        await vOp(env, 'criar', { venda: { id: vendaId, plano_id: plano.id, ...c, valor: plano.preco, status: 'pendente', metodo: 'pix', mp_id: String(d.id), pix_codigo: td.qr_code, criado_em: agora() } });
+        ctx.waitUntil(vEspelhar(env));
+        return json({ sucesso: true, venda_id: vendaId, qr_code: td.qr_code, qr_base64: td.qr_code_base64 || null, valor: plano.preco, plano: plano.nome, minutos: plano.minutos });
+      }
+      // volta à tela do Pix pendente (o cliente saiu para pagar no app do banco)
+      if (p.startsWith('/portal/pix/') && m === 'GET') {
+        const v = (await lerVendas(env)).find(x => x.id === decodeURIComponent(p.split('/').pop()));
+        if (!v || v.metodo !== 'pix' || v.status !== 'pendente') return json({ sucesso: false }, 404);
+        const d = await mpPagamento(env, v.mp_id).catch(() => null); const td = d?.point_of_interaction?.transaction_data;
+        return json({ sucesso: true, venda_id: v.id, qr_code: td?.qr_code || v.pix_codigo, qr_base64: td?.qr_code_base64 || null, valor: v.valor });
+      }
+      if (p === '/webhook/mercadopago' && m === 'POST') {
+        const b = await req.json().catch(() => ({})); const id = b?.data?.id || url.searchParams.get('data.id') || url.searchParams.get('id');
+        if (id && env.MERCADOPAGO_TOKEN) ctx.waitUntil((async () => { const d = await mpPagamento(env, id); const v = (await lerVendas(env)).find(x => x.id === d.external_reference); await conferirPix(env, v); })().catch(e => console.error('webhook mp', e.message)));
+        return json({ success: true });
+      }
       if ((p === '/portal/iniciar-pagamento' && m === 'POST') || (p === '/portal/ir' && m === 'GET')) {
         const irLink = p === '/portal/ir'; const q = url.searchParams;
-        const { plano_id, mac_cliente, ip_cliente, cliente_nome, cliente_celular } = irLink ? { plano_id: q.get('plano'), mac_cliente: q.get('mac'), ip_cliente: q.get('ip'), cliente_nome: q.get('nome'), cliente_celular: q.get('cel') } : await corpo(req);
+        const { plano_id, mac_cliente: mac_cliente0, ip_cliente: ip_cliente0, cliente_nome: cliente_nome0, cliente_celular: cliente_celular0 } = irLink ? { plano_id: q.get('plano'), mac_cliente: q.get('mac'), ip_cliente: q.get('ip'), cliente_nome: q.get('nome'), cliente_celular: q.get('cel') } : await corpo(req);
+        // dados vindos do aparelho: validados (vão para o Mikrotik e para o Telegram)
+        const mac_cliente = /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(mac_cliente0 || '') ? mac_cliente0.toUpperCase() : null;
+        const ip_cliente = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)\d{1,3}\.\d{1,3}(\.\d{1,3})?$/.test(ip_cliente0 || '') ? ip_cliente0 : null;
+        const cliente_nome = String(cliente_nome0 || '').replace(/[^\p{L}\p{N} .'-]/gu, '').trim().slice(0, 60);
+        const cliente_celular = String(cliente_celular0 || '').replace(/\D/g, '').slice(0, 13);
         const plano = (await lerPlanos(env, true)).find(x => x.id === plano_id); // sempre o plano mais recente do admin
         if (!plano) return json({ sucesso: false, erro: 'Plano não encontrado' }, 400);
         const vendaId = crypto.randomUUID(); const ip = ip_cliente || ipDe(req);
@@ -393,13 +445,14 @@ export default {
         await vListar(env);
         const nova = { id: vendaId, plano_id: plano.id, mac_cliente: mac_cliente || null, ip_cliente: ip, cliente_nome: cliente_nome || null, cliente_celular: cliente_celular || null, valor: plano.preco, status: 'pendente', payment_id: vendaId, url_checkout: d.url, criado_em: agora() };
         await vOp(env, 'criar', { venda: nova }); ctx.waitUntil(vEspelhar(env));
-        if (irLink) { const lg = q.get('lg') || ''; const destino = (mac_cliente && /^http:\/\//.test(lg)) ? lg + '?username=' + encodeURIComponent('T-' + mac_cliente) + '&dst=' + encodeURIComponent(d.url) : d.url; return new Response(null, { status: 302, headers: { Location: destino } }); }
+        if (irLink) { const lg = q.get('lg') || ''; const destino = (mac_cliente && /^http:\/\/(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|wifi\.aqui)(:\d+)?\//.test(lg + '/')) ? lg + '?username=' + encodeURIComponent('T-' + mac_cliente) + '&dst=' + encodeURIComponent(d.url) : d.url; return new Response(null, { status: 302, headers: { Location: destino } }); }
         return json({ sucesso: true, url_pagamento: d.url, venda_id: vendaId, plano: { nome: plano.nome, minutos: plano.minutos, preco: plano.preco } });
       }
       if (p.startsWith('/portal/status/')) {
         const id = decodeURIComponent(p.split('/').pop());
-        const v = (await lerVendas(env)).find(x => x.id === id);
+        let v = (await lerVendas(env)).find(x => x.id === id);
         if (!v) return json({ sucesso: false, erro: 'Venda não encontrada' }, 404);
+        if (v.metodo === 'pix' && v.status === 'pendente' && env.MERCADOPAGO_TOKEN && await conferirPix(env, v).catch(() => false)) v = (await lerVendas(env)).find(x => x.id === id) || v;
         const pl = (await lerPlanos(env)).find(x => x.id === v.plano_id);
         return json({ sucesso: true, status: v.status, pago: v.status === 'pago', plano_id: v.plano_id, plano_minutos: pl?.minutos || 60, plano_nome: pl?.nome || '', liberado: !!v.liberado, inicio_sessao: v.liberado ? (v.liberado_em || v.inicio_sessao) : null });
       }
@@ -411,7 +464,7 @@ export default {
       }
       // Sync / health
       if (p === '/mikrotik/sync' && m === 'POST') return sincronizar(req, env, ctx, url);
-      if (p === '/health') return json({ status: 'online', servico: 'WiFi Aqui', versao: VERSAO, gist: env.WIFIAQUI_GIST_ID, mikrotik: env.MIKROTIK_HOST || '(não configurado)', token_ok: !!env.GITHUB_TOKEN, checkout_api_key: !!env.INFINITEPAY_API_KEY });
+      if (p === '/health') return json({ status: 'online', servico: 'WiFi Aqui', versao: VERSAO, token_ok: !!env.GITHUB_TOKEN, checkout_api_key: !!env.INFINITEPAY_API_KEY });
       // Admin
       if (p.startsWith('/admin')) {
         const senha = req.headers.get('x-admin-password') || url.searchParams.get('senha');
@@ -428,25 +481,26 @@ export default {
             return { ...c, plano: teste ? 'Teste grátis' : (pl?.nome || null), cliente_nome: ven?.cliente_nome || null, cliente_celular: ven?.cliente_celular || null, restaMin: ac ? ac.restaMin : null, totalMin: ac ? ac.totalMin : (pl?.minutos || null) };
           });
           const pagas = vendas.filter(v => v.status === 'pago');
-          const de = pref => pagas.filter(v => v.criado_em?.startsWith(pref));
+          const de = pref => pagas.filter(v => locDia(v.criado_em).startsWith(pref));
           return json({ sucesso: true, resumo: { vendas_hoje: de(hoje()).length, receita_hoje: de(hoje()).reduce((s, v) => s + (v.valor || 0), 0), vendas_mes: de(mes()).length, receita_mes: de(mes()).reduce((s, v) => s + (v.valor || 0), 0), total_vendas: pagas.length, clientes_ativos: ativos.length },
-            clientes_ativos: ativos, vendas_hoje: vendas.filter(v => v.criado_em?.startsWith(hoje())).sort((a, b) => b.criado_em.localeCompare(a.criado_em)) });
+            clientes_ativos: ativos, vendas_hoje: vendas.filter(v => locDia(v.criado_em).startsWith(hoje())).sort((a, b) => b.criado_em.localeCompare(a.criado_em)) });
         }
         if (p === '/admin/planos' && m === 'GET') return json({ sucesso: true, planos: await lerPlanos(env) });
         if (p === '/admin/planos' && m === 'POST') {
           const { nome, descricao, minutos, preco } = await corpo(req);
-          if (!nome || !minutos || !preco) return json({ erro: 'Dados incompletos' }, 400);
+          if (!nome || !(+minutos > 0) || !(+preco >= 100)) return json({ erro: 'Dados inválidos (preço mínimo R$ 1,00)' }, 400);
           const planos = await lerPlanos(env); const id = `plano-${minutos}min-${Date.now()}`;
-          planos.push({ id, nome, descricao: descricao || '', minutos, preco, ativo: true }); await salvarPlanos(env, planos);
+          planos.push({ id, nome, descricao: descricao || '', minutos: +minutos, preco: Math.round(+preco), ativo: true }); await salvarPlanos(env, planos);
           return json({ sucesso: true, id, mensagem: 'Plano criado!' });
         }
         if (p.startsWith('/admin/planos/')) {
           const id = decodeURIComponent(p.split('/').pop()); const planos = await lerPlanos(env); const i = planos.findIndex(x => x.id === id);
           if (i < 0) return json({ erro: 'Plano não encontrado' }, 404);
-          if (m === 'PUT') { const b = await corpo(req); for (const k of ['nome', 'descricao', 'minutos', 'preco', 'ativo', 'popular']) if (b[k] !== undefined) planos[i][k] = b[k]; await salvarPlanos(env, planos); return json({ sucesso: true, mensagem: 'Plano atualizado!' }); }
+          if (m === 'PUT') { const b = await corpo(req); if ((b.preco !== undefined && !(+b.preco >= 100)) || (b.minutos !== undefined && !(+b.minutos > 0))) return json({ erro: 'Dados inválidos (preço mínimo R$ 1,00, tempo maior que 0)' }, 400);
+            for (const k of ['nome', 'descricao', 'minutos', 'preco', 'ativo', 'popular']) if (b[k] !== undefined) planos[i][k] = (k === 'minutos' || k === 'preco') ? (k === 'preco' ? Math.round(+b[k]) : +b[k]) : (k === 'ativo' || k === 'popular') ? !!b[k] : b[k]; await salvarPlanos(env, planos); return json({ sucesso: true, mensagem: 'Plano atualizado!' }); }
           if (m === 'DELETE') { planos[i].ativo = false; await salvarPlanos(env, planos); return json({ sucesso: true, mensagem: 'Plano desativado' }); }
         }
-        if (p === '/admin/vendas') { const f = url.searchParams.get('periodo') === 'mes' ? mes() : hoje(); return json({ sucesso: true, vendas: (await lerVendas(env)).filter(v => v.criado_em?.startsWith(f)).sort((a, b) => b.criado_em.localeCompare(a.criado_em)) }); }
+        if (p === '/admin/vendas') { const f = url.searchParams.get('periodo') === 'mes' ? mes() : hoje(); return json({ sucesso: true, vendas: (await lerVendas(env)).filter(v => locDia(v.criado_em).startsWith(f)).sort((a, b) => b.criado_em.localeCompare(a.criado_em)) }); }
         if (p === '/admin/mikrotik/status') {
           if (env.MIKROTIK_HOST) return json({ sucesso: true, ...(await mkStatus(env)) });
           const e = await redeChamar(env, '/estado');
