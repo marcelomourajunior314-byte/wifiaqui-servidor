@@ -43,7 +43,7 @@ const { log } = await import(pathToFileURL(tmp + '/sockets.mjs'));
 
 console.log('Servidor (cloudflare/src/worker.js)');
 let files, pc, calls;
-const reset = () => { files = { 'planos.json': { content: JSON.stringify([{ id: 'p60', nome: 'Turbo', minutos: 60, preco: 800, ativo: true }]) }, 'rede.json': { content: JSON.stringify({ capacidadeMbps: 200, testeVelocidadeMin: 5 }) } }; pc = { status: 200, body: { success: true, paid: true } }; calls = []; log.length = 0; };
+const reset = () => { files = { 'planos.json': { content: JSON.stringify([{ id: 'p60', nome: 'Turbo', minutos: 60, preco: 800, ativo: true }]) }, 'rede.json': { content: JSON.stringify({ capacidadeMbps: 200, testeVelocidadeMin: 5 }) } }; pc = { status: 200, body: { success: true, paid: true } }; calls = []; log.length = 0; if (typeof env !== 'undefined') env.REDE = novoDO(); };
 globalThis.fetch = async (u, o = {}) => { u = String(u); const m = o.method || 'GET'; calls.push([m, u, o.body]); const J = (x, s = 200) => new Response(JSON.stringify(x), { status: s });
   if (u.includes('api.github.com/gists') && m === 'GET') return J({ files });
   if (u.includes('api.github.com/gists') && m === 'PATCH') { const b = JSON.parse(o.body).files; for (const k in b) files[k] = { content: b[k].content }; return J({}); }
@@ -75,6 +75,15 @@ reset(); id = await novaVenda(); pc = { status: 200, body: { success: true, paid
 ok(vendas()[0].status === 'pendente' && tg()[0]?.includes('RECUSADO'), 'pagamento NÃO confirmado é recusado (e avisa)');
 reset(); id = await novaVenda(); await new Promise(r => setTimeout(r, 4100)); await run('POST', '/webhook/infinitepay', hook(id, { transaction_nsu: undefined }));
 ok(vendas()[0].status === 'pendente', 'webhook falso (sem transaction_nsu) é recusado');
+// vendas no Durable Object: webhook e retorno chegando juntos não duplicam aviso nem liberação
+reset(); id = await novaVenda(); await Promise.all([run('POST', '/webhook/infinitepay', hook(id)), run('GET', '/portal/sucesso?order_nsu=' + id + '&transaction_nsu=T&slug=S')]);
+ok(tg().filter(m => m.includes('NOVA VENDA')).length === 1, 'webhook + retorno ao mesmo tempo → só um aviso de venda');
+// venda antiga só no Gist (antes do DO) é migrada sozinha
+reset(); files['vendas.json'] = { content: JSON.stringify([{ id: 'old-1', plano_id: 'p60', status: 'pago', mac_cliente: 'AA:BB:CC:DD:EE:77', valor: 800, criado_em: '2026-10-01T10:00:00.000Z', minutos: 60 }]) };
+{ const d = await (await run('GET', '/portal/historico?mac=AA:BB:CC:DD:EE:77')).json(); ok(d.compras.length === 1, 'vendas antigas do Gist são migradas para o novo registro'); }
+// venda que sumiu do registro é refeita pela descrição da cobrança e o acesso é liberado
+reset(); await run('POST', '/webhook/infinitepay', { order_nsu: 'zzzz-9999', transaction_nsu: 'T', invoice_slug: 'S', items: [{ description: 'WiFi Aqui | Turbo (60min) | IP:192.168.50.9 | MAC:AA:BB:CC:DD:EE:55 | NOME:Ana | CEL:4799' }] });
+ok(tg().some(m => m.includes('NOVA VENDA') && m.includes('Ana') && m.includes('4799')), 'venda sumida é reconstruída (com nome e celular) e liberada');
 reset(); ok((await run('GET', '/admin/dashboard')).status === 401, 'admin sem senha → 401');
 reset(); ok((await (await run('GET', '/admin/mikrotik/status', null, { 'x-admin-password': 's' })).json()).conectado === true, 'admin: status do Mikrotik');
 

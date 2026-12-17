@@ -47,16 +47,24 @@ async function lerPlanos(env, fresco) {
   if (!fresco && cachePlanos.v && Date.now() - cachePlanos.t < 5000) return cachePlanos.v; // portal abre mais rápido (planos mudam pouco)
   try { const t = await arquivo(env, await gist(env), 'planos.json'); const v = t ? JSON.parse(t) : planosDefault; cachePlanos = { t: Date.now(), v }; return v } catch { return cachePlanos.v || planosDefault }
 }
-async function lerVendas(env, fresco) { try { const t = await arquivo(env, await gist(env, fresco), 'vendas.json'); return t ? JSON.parse(t) : [] } catch { return [] } }
-// Para quem vai GRAVAR: tenta de novo e, se não conseguir ler, falha (nunca devolve lista vazia que apagaria o histórico)
-async function lerVendasParaGravar(env) {
-  let erro;
-  for (let t = 0; t < 3; t++) {
-    try { const g = await gist(env, true); const tx = await arquivo(env, g, 'vendas.json'); return tx ? JSON.parse(tx) : []; } catch (e) { erro = e; await new Promise(r => setTimeout(r, 800)); }
-  }
-  throw erro || new Error('vendas ilegíveis');
+// Vendas: ficam no Durable Object (leitura/gravação atômica e rápida, sem corrida entre webhook, retorno e sincronização).
+// O Gist guarda só uma cópia de segurança (e semeia o DO na primeira vez).
+async function lerVendasGist(env) { const t = await arquivo(env, await gist(env, true), 'vendas.json'); return t ? JSON.parse(t) : []; }
+async function vOp(env, op, corpo) {
+  const r = await rede(env).fetch('https://rede/vendas/' + op, { method: 'POST', body: JSON.stringify(corpo || {}) });
+  if (!r.ok) throw new Error('vendas ' + op + ' ' + r.status);
+  return r.json();
 }
-const salvarVendas = (env, v) => salvar(env, 'vendas.json', v.slice(-500));
+async function vListar(env) {
+  const r = await vOp(env, 'listar');
+  if (r.semeado) return r.vendas;
+  const antigas = await lerVendasGist(env).catch(() => null);
+  if (antigas === null) throw new Error('vendas: Gist ilegível na primeira carga');
+  await vOp(env, 'semear', { vendas: antigas });
+  return antigas;
+}
+async function lerVendas(env) { try { return await vListar(env); } catch (e) { console.error('lerVendas', e.message); return []; } }
+async function vEspelhar(env) { try { const v = (await vOp(env, 'listar')).vendas || []; if (!(await salvar(env, 'vendas.json', v)) && !(await salvar(env, 'vendas.json', v))) console.error('espelho do Gist falhou'); } catch (e) { console.error('espelho', e.message); } }
 const salvarPlanos = (env, p) => salvar(env, 'planos.json', p);
 
 async function telegram(env, msg) {
@@ -175,23 +183,22 @@ async function confirmarPagamento(env, body) {
 async function processarPagamento(body, env) {
   const { order_nsu, items } = body || {};
   if (!order_nsu) return;
-  let vendas = await lerVendasParaGravar(env);
-  let i = vendas.findIndex(v => v.id === order_nsu);
-  for (let t = 0; i < 0 && t < 3; t++) { await new Promise(r => setTimeout(r, 2500)); vendas = await lerVendasParaGravar(env); i = vendas.findIndex(v => v.id === order_nsu); }
-  if (i < 0) { // venda sumiu do registro: reconstrói pela descrição da cobrança (plano, IP e MAC vão nela) para o pagamento nunca se perder
+  await vListar(env); // garante que o DO já recebeu as vendas antigas do Gist
+  let venda = (await vOp(env, 'buscar', { id: order_nsu })).venda;
+  for (let t = 0; !venda && t < 2; t++) { await new Promise(r => setTimeout(r, 2000)); venda = (await vOp(env, 'buscar', { id: order_nsu })).venda; }
+  if (!venda) { // venda sumiu do registro: reconstrói pela descrição da cobrança (plano, IP, MAC, nome e celular vão nela) para o pagamento nunca se perder
     const d0 = items?.[0]?.description || ''; const nomePl = d0.match(/WiFi Aqui \| ([^(|]+?)\s*\(/)?.[1]?.trim();
     const pl0 = nomePl ? (await lerPlanos(env)).find(p => p.nome === nomePl) : null;
-    if (pl0) { vendas.push({ id: order_nsu, plano_id: pl0.id, mac_cliente: d0.match(/MAC:([^|]+)/)?.[1]?.trim() || null, cliente_nome: d0.match(/NOME:([^|]+)/)?.[1]?.trim() || null, cliente_celular: d0.match(/CEL:([^|]+)/)?.[1]?.trim() || null, ip_cliente: d0.match(/IP:([^|]+)/)?.[1]?.trim() || null, valor: pl0.preco, status: 'pendente', payment_id: order_nsu, criado_em: agora(), reconstruida: true }); i = vendas.length - 1; }
+    if (pl0) { venda = { id: order_nsu, plano_id: pl0.id, mac_cliente: d0.match(/MAC:([^|]+)/)?.[1]?.trim() || null, cliente_nome: d0.match(/NOME:([^|]+)/)?.[1]?.trim() || null, cliente_celular: d0.match(/CEL:([^|]+)/)?.[1]?.trim() || null, ip_cliente: d0.match(/IP:([^|]+)/)?.[1]?.trim() || null, valor: pl0.preco, status: 'pendente', payment_id: order_nsu, criado_em: agora(), reconstruida: true }; await vOp(env, 'criar', { venda }); }
   }
-  if (i < 0) { await telegram(env, `⚠️ WiFi Aqui: aviso de pagamento para venda desconhecida (${order_nsu}). Se o valor caiu, libere manualmente.`); return; }
-  if (vendas[i].status === 'pago') return;
+  if (!venda) { await telegram(env, `⚠️ WiFi Aqui: aviso de pagamento para venda desconhecida (${order_nsu}). Se o valor caiu, libere manualmente.`); return; }
+  if (venda.status === 'pago') return;
   const conf = await confirmarPagamento(env, body);
   if (conf === 'nao_pago') {
     console.warn('Webhook recusado (pagamento não confirmado na InfinitePay)', order_nsu);
     await telegram(env, `⚠️ WiFi Aqui: aviso de pagamento RECUSADO (não confirmado na InfinitePay)\nVenda: ${order_nsu}\nSe o valor caiu na sua conta, libere o acesso manualmente.`);
     return;
   }
-  const venda = vendas[i];
   const desc = items?.[0]?.description || '';
   const ipDesc = desc.match(/IP:([^|]+)/)?.[1]?.trim() || null;
   const macDesc = desc.match(/MAC:([^|]+)/)?.[1]?.trim() || null;
@@ -202,20 +209,20 @@ async function processarPagamento(body, env) {
   const macFinal = (venda.mac_cliente || macDesc || '').toUpperCase();
   const username = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(macFinal) ? macFinal : `wa_${Date.now()}`; // por MAC: reconecta sozinho
   const password = username === macFinal ? '' : crypto.randomUUID().slice(0, 8);
+  // "Reserva" atômica da venda: webhook e retorno do checkout chegam quase juntos, só um deles segue (sem avisar nem liberar em dobro)
+  const reserva = await vOp(env, 'pagar', { id: order_nsu, patch: { status: 'pago', mikrotik_user: username, mikrotik_senha: password, minutos: plano.minutos, mac_cliente: venda.mac_cliente || macDesc, ip_cliente: venda.ip_cliente || ipDesc, liberado: false, inicio_sessao: agora() } });
+  if (reserva.ja) return;
   // Liberação: se o Mikrotik estiver acessível direto (MIKROTIK_HOST), libera na hora;
-  // senão (Starlink/4G), o próprio Mikrotik busca na próxima sincronização (/mikrotik/sync, ~20s).
-  let liberado = false;
+  // senão (Starlink/4G), o próprio Mikrotik busca na próxima sincronização (/mikrotik/sync, ~5s).
   if (env.MIKROTIK_HOST) {
     try {
       await mkCriarUsuario(env, { username, password, minutos: plano.minutos, mac: venda.mac_cliente || macDesc });
       const ip = venda.ip_cliente || ipDesc;
       if (ip && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip)) await mkLogin(env, { username, password, ip }).catch(e => console.error('mk login', e.message));
-      liberado = true;
+      await vOp(env, 'liberar', { ids: [order_nsu.slice(0, 8)] });
     } catch (e) { console.error('Mikrotik direto falhou (vai pela sincronização):', e.message); }
   }
-
-  vendas[i] = { ...venda, status: 'pago', mikrotik_user: username, mikrotik_senha: password, minutos: plano.minutos, mac_cliente: venda.mac_cliente || macDesc, ip_cliente: venda.ip_cliente || ipDesc, liberado, inicio_sessao: agora() };
-  await salvarVendas(env, vendas);
+  await vEspelhar(env);
   await telegram(env, ['💳 NOVA VENDA — WiFi Aqui!', `📶 Plano: ${plano.nome} (${plano.minutos}min)`, `💰 Valor: R$${(venda.valor / 100).toFixed(2)}`,
     venda.cliente_nome ? `👤 Nome: ${venda.cliente_nome}` : '', venda.cliente_celular ? `📱 Celular: ${venda.cliente_celular}` : '',
     `🔌 MAC: ${venda.mac_cliente || 'N/A'}`, `🌐 IP: ${venda.ip_cliente || 'N/A'}`, conf === 'indefinido' ? '⚠️ Não consegui confirmar na InfinitePay agora — confira se o valor caiu.' : ''].filter(Boolean).join('\n'));
@@ -264,6 +271,17 @@ export class Rede extends DurableObject {
       await this.ctx.storage.put('s', s);
       return resp({ decisao: d, alertas, remover, restaurar: ct.restaurar, medir });
     }
+    if (u.pathname.startsWith('/vendas/')) { // vendas: leitura e gravação atômicas (cada chamada roda sozinha, sem corrida)
+      const op = u.pathname.slice(8); const b = await req.json().catch(() => ({})); let v = await this.ctx.storage.get('vendas');
+      if (op === 'listar') return resp({ semeado: v !== undefined, vendas: v || [] });
+      if (op === 'semear') { if (v === undefined) await this.ctx.storage.put('vendas', (b.vendas || []).slice(-500)); return resp({ ok: true }); }
+      v = v || [];
+      if (op === 'buscar') return resp({ venda: v.find(x => x.id === b.id) || null });
+      if (op === 'criar') { if (!v.some(x => x.id === b.venda.id)) { v.push(b.venda); await this.ctx.storage.put('vendas', v.slice(-500)); } return resp({ ok: true }); }
+      if (op === 'pagar') { const i = v.findIndex(x => x.id === b.id); if (i < 0) return resp({ nao_achou: true }); if (v[i].status === 'pago') return resp({ ja: true }); v[i] = { ...v[i], ...b.patch }; await this.ctx.storage.put('vendas', v); return resp({ ok: true, venda: v[i] }); }
+      if (op === 'liberar') { let mudou = 0; v = v.map(x => (b.ids || []).includes(x.id.slice(0, 8)) && !x.liberado ? (mudou++, { ...x, liberado: true, liberado_em: agora(), inicio_sessao: agora() }) : x); if (mudou) await this.ctx.storage.put('vendas', v); return resp({ mudou }); }
+      return resp({ erro: 'op?' });
+    }
     if (u.pathname === '/testar') { s.testarAgora = true; await this.ctx.storage.put('s', s); return resp({ ok: true }); }
     if (u.pathname === '/remover') { const { usuario } = await req.json(); s.remover = [...new Set([...(s.remover || []), usuario])]; await this.ctx.storage.put('s', s); return resp({ ok: true }); }
     if (u.pathname === '/checar') {
@@ -285,16 +303,15 @@ async function sincronizar(req, env, ctx, url) {
     perda: q.has('pr') ? Math.max(0, Math.min(100, Math.round((3 - (+q.get('pr') || 0)) / 3 * 100))) : null, ping: +q.get('lat') || null, users: lerUsuarios(q.get('users')) };
   const okIds = (q.get('ok') || '').split(',').map(x => x.trim()).filter(Boolean);
   const cfg = await lerRedeCfg(env);
-  let vendas = await lerVendas(env, okIds.length > 0);
+  const vendas = await lerVendas(env);
   const limitePend = Date.now() - 6 * 3600 * 1000;
   const pendentes = vendas.filter(v => v.status === 'pago' && !v.liberado && v.mikrotik_user && new Date(v.inicio_sessao || v.criado_em).getTime() > limitePend && !okIds.includes(v.id.slice(0, 8)));
   const novos = pendentes.map(v => ({ id: v.id.slice(0, 8), usuario: v.mikrotik_user, senha: v.mikrotik_senha || '', total: (v.minutos || 60) * 60, ip: v.ip_cliente || null, mac: v.mac_cliente || null }));
   const r = await redeChamar(env, '/amostra', { metr, cfg, agora: Date.now(), novos });
 
-  if (okIds.length) {
-    let mudou = false;
-    vendas = vendas.map(v => okIds.includes(v.id.slice(0, 8)) && !v.liberado ? (mudou = true, { ...v, liberado: true, liberado_em: agora(), inicio_sessao: agora() }) : v);
-    if (mudou) await salvarVendas(env, vendas);
+  if (okIds.length) { // o Mikrotik confirmou que liberou: o tempo do cliente passa a contar daqui
+    const r2 = await vOp(env, 'liberar', { ids: okIds }).catch(e => (console.error('liberar', e.message), { mudou: 0 }));
+    if (r2.mudou) ctx.waitUntil(vEspelhar(env));
   }
   // ADD <id> <usuario> <senha|-> <segundos> <ip|-> <mac|->  (cria ou devolve o tempo que faltava)
   const linhas = ['OK', `RATE ${r.decisao.downBps} ${r.decisao.upBps} ${r.decisao.modo} ${r.decisao.faixa + 1}`];
@@ -373,9 +390,9 @@ export default {
           if (r && r.ok && d.url) break; console.error('InfinitePay tentativa', t + 1, r && r.status, JSON.stringify(d)); await new Promise(x => setTimeout(x, 700));
         }
         if (!r || !r.ok || !d.url) { console.error('InfinitePay', JSON.stringify(d)); return json({ sucesso: false, erro: 'Erro ao processar pagamento', detalhe: (d && (d.message || d.error || d.erro)) || (r ? 'HTTP ' + r.status : 'sem resposta'), preco_centavos: Math.round(plano.preco) }, 500); }
-        const vendas = await lerVendasParaGravar(env);
-        vendas.push({ id: vendaId, plano_id: plano.id, mac_cliente: mac_cliente || null, ip_cliente: ip, cliente_nome: cliente_nome || null, cliente_celular: cliente_celular || null, valor: plano.preco, status: 'pendente', payment_id: vendaId, url_checkout: d.url, criado_em: agora() });
-        if (!(await salvarVendas(env, vendas)) && !(await salvarVendas(env, vendas))) console.error('venda não gravada', vendaId);
+        await vListar(env);
+        const nova = { id: vendaId, plano_id: plano.id, mac_cliente: mac_cliente || null, ip_cliente: ip, cliente_nome: cliente_nome || null, cliente_celular: cliente_celular || null, valor: plano.preco, status: 'pendente', payment_id: vendaId, url_checkout: d.url, criado_em: agora() };
+        await vOp(env, 'criar', { venda: nova }); ctx.waitUntil(vEspelhar(env));
         if (irLink) { const lg = q.get('lg') || ''; const destino = (mac_cliente && /^http:\/\//.test(lg)) ? lg + '?username=' + encodeURIComponent('T-' + mac_cliente) + '&dst=' + encodeURIComponent(d.url) : d.url; return new Response(null, { status: 302, headers: { Location: destino } }); }
         return json({ sucesso: true, url_pagamento: d.url, venda_id: vendaId, plano: { nome: plano.nome, minutos: plano.minutos, preco: plano.preco } });
       }
